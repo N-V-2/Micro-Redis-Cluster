@@ -1,0 +1,12 @@
+[package]
+name = "cluster-ctl"
+description = "Operator CLI: add-node, remove-node and status, talking to the coordinator."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+micro-redis.workspace = true
+tokio.workspace = true

@@ -1,0 +1,7 @@
+/target
+# Logs, pid files and mrc-check histories from the scripts.
+/run
+mrc-history-*.jsonl
+.DS_Store
+.idea/
+.vscode/

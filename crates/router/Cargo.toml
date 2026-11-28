@@ -1,0 +1,12 @@
+[package]
+name = "mrc-router"
+description = "Router: speaks RESP2 to clients and forwards each command to the node that owns its key."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+micro-redis.workspace = true
+mrc-common.workspace = true
+tokio.workspace = true

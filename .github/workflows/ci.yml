@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # While this is "false", the cluster checks below run on every push but
+  # can't fail the build (they will fail until routing and migration exist).
+  # Flip it to "true" once `./scripts/check.sh full` passes locally.
+  MRC_CHECK_REQUIRED: "false"
+
+jobs:
+  test:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  mrc-check:
+    name: mrc-check
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the cluster, mrc-check and the reference micro-redis
+        run: ./scripts/build.sh
+      - name: Smoke test (mrc-check against the reference micro-redis alone)
+        run: ./scripts/check.sh smoke
+      - name: Static cluster, traffic only
+        run: ./scripts/check.sh static
+        continue-on-error: ${{ env.MRC_CHECK_REQUIRED != 'true' }}
+      - name: Full schedule (pause a router, add a node, remove a node)
+        run: ./scripts/check.sh full
+        continue-on-error: ${{ env.MRC_CHECK_REQUIRED != 'true' }}
+      - name: Stop the cluster
+        if: always()
+        run: ./scripts/stop-cluster.sh
+      - name: Upload logs and histories
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mrc-check-run
+          path: run/
+          if-no-files-found: ignore

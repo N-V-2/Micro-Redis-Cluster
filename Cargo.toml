@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# The course tools are a git submodule with their own workspace. Excluding
+# them stops Cargo from adopting micro-redis as one of our members when we
+# depend on it by path.
+exclude = ["tools"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+# The reference Micro-Redis from the course tools (pinned by the submodule).
+micro-redis = { path = "tools/goms-2026-t1-tools/micro-redis" }
+mrc-common = { path = "crates/common" }
+
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+# Ring positions are the 64-bit xxh3 hash of a key's raw bytes, seed 0.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
