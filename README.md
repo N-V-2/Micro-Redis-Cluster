@@ -36,6 +36,10 @@ same whether they run on one machine or several.
 | `crates/router` | `mrc-router` | Client-facing: answers `PING`/`SELECT`, forwards everything else to the key's owner |
 | `crates/coordinator` | `mrc-coordinator` | Holds the ring and its epoch, and answers `CLUSTER.*` commands |
 | `crates/cluster-ctl` | `cluster-ctl` | Operator CLI, talks to the coordinator |
+| `crates/tests` | (tests only) | In-process integration tests: whole clusters on ephemeral ports |
+
+The node, router and coordinator are each a library with a thin `main.rs`, so
+the integration tests can run them inside one process.
 
 ### The ring
 
@@ -67,10 +71,13 @@ the coordinator answers. Then, for each client request:
 
 Each client connection has its own connection to each storage node, opened
 when first needed. One client's commands therefore reach a node in the order
-they were sent, and a slow client never blocks another. If a node connection
-fails, the command is answered with an error and not retried, because the node
-may already have applied it (re-running an `RPUSH` would duplicate its values).
-The next command opens a fresh connection.
+they were sent, and a slow client never blocks another. A node may refuse a
+command because the router's ring is out of date; the router then catches up
+and retries, as described in [Ownership checks and stale
+routers](#ownership-checks-and-stale-routers). If a node connection fails
+after a write was sent, the write is answered with an error and not retried,
+because the node may already have applied it (re-running an `RPUSH` would
+duplicate its values). The next command opens a fresh connection.
 
 ### Internal commands
 
@@ -79,11 +86,12 @@ The next command opens a fresh connection.
 | coordinator | `CLUSTER.RING` | `[epoch, vnodes, node, ...]` |
 | coordinator | `CLUSTER.STATUS` | the report `cluster-ctl status` prints |
 | coordinator | `PING` | `PONG` |
+| coordinator | `CLUSTER.ADDNODE <addr>` / `CLUSTER.REMOVENODE <addr>` | a one-line summary, once the change has finished |
 | node | `NODE.KEYCOUNT` | number of keys the node holds |
+| node | `NODE.STATE`, `NODE.PREPARE`, `NODE.IMPORT`, `NODE.COMMIT` | see [Messages](#messages) |
 
 Live membership changes (`cluster-ctl add-node` / `remove-node`) follow the
-protocol described in the next section. Until it is wired in, the coordinator
-rejects them with an error.
+protocol described in the next section.
 
 ## Migration protocol
 
@@ -146,9 +154,9 @@ All messages are RESP2 arrays of bulk strings.
 | Message | From → to | Effect | Reply |
 |---|---|---|---|
 | `NODE.PREPARE <e> <e'> <vnodes> <node>...` | coordinator → every node in the old and new rings | Under the lock: require `Stable { epoch: e }` (or a fresh node at epoch 0), become `Moving { e, ring, e', ring' }`, and snapshot every held key with `ring.owner == self && ring'.owner != self`. Freezing and snapshotting happen in one critical section. | the snapshot: an array of `[key, "string", value]` / `[key, "list", [items...]]` |
-| `NODE.IMPORT <e'> <key> S <value> <key> L <n> <item>... ...` | coordinator → each destination | Require `Moving { next_epoch: e' }`, then store each key, replacing any existing value. | `OK` |
+| `NODE.IMPORT <e'> <key> S <value> <key> L <n> <item>... ...` | coordinator → each destination | Require `Moving { next_epoch: e' }` and that every key is incoming here (`ring.owner != self && ring'.owner == self`), then store each key, replacing any existing value. A batch with a key that isn't incoming is rejected whole. | `OK` |
 | `NODE.COMMIT <e'>` | coordinator → every node in the old and new rings | Under the lock: become `Stable { e', ring' }`, then delete every held key with `ring'.owner != self`. | `OK` |
-| `NODE.STATE` | coordinator, debugging | none | `[epoch, next_epoch or -1, keycount]` |
+| `NODE.STATE` | coordinator, before a change | none | `[epoch, next_epoch or -1, keycount, own address]` |
 
 Every message is idempotent, so the coordinator can resend after a connection
 error:
@@ -161,6 +169,11 @@ error:
 A `PREPARE` or `COMMIT` for any other epoch can only be a bug, so the node
 returns an error and the coordinator logs it and stops the change.
 
+A message that arrives *late* (the coordinator timed out on one connection,
+resent on another, and the change went on to commit) finds the node at
+`Stable { e' }`. `PREPARE` and `IMPORT` require a different state, so the
+late copy is refused and has no effect.
+
 The coordinator relays the data itself: the `PREPARE` reply becomes the
 `IMPORT` request. Nodes stay purely request/response and all orchestration is
 in one place, at the cost of one extra hop for the bytes.
@@ -169,9 +182,13 @@ in one place, at the cost of one extra hop for the bytes.
 
 `add-node N` takes the ring from `R_e` to `R_e' = R_e + N`, with `e' = e + 1`:
 
-0. The coordinator takes the change mutex and checks that `N` is not in
-   `R_e`, answers `PING`, and reports `NODE.KEYCOUNT == 0`. A failed check
-   refuses the change before anything has changed.
+0. The coordinator takes the change mutex, checks that `N` is not in `R_e`,
+   and sends `NODE.STATE` to every node in `R_e ∪ {N}`. Each must answer, not
+   be in the middle of a change, and call itself by the address on the ring
+   (otherwise it could never find itself there). Members must be at `e`. `N`
+   must hold no keys and be either fresh (epoch 0) or at `e` (a node removed
+   at `e` and still running). A failed check refuses the change before
+   anything has changed, so step 1 can never be rejected.
 1. `NODE.PREPARE e e' ring'` goes to every node in `R_e ∪ {N}`, in parallel.
    Each old node freezes and returns its keys that now belong to `N`. `N` goes
    from `Stable { 0 }` to `Moving { 0, empty, e', ring' }`, with an empty
@@ -183,13 +200,26 @@ in one place, at the cost of one extra hop for the bytes.
    node becomes `Stable { e' }` and deletes the keys it gave away. `N` becomes
    `Stable { e' }` and starts serving.
 5. Once every `COMMIT` is acknowledged, the coordinator clears the change,
-   releases the mutex and replies `OK`.
+   releases the mutex and replies with a one-line summary, and `cluster-ctl`
+   exits 0.
+
+The change runs in its own task, so a `cluster-ctl` that is interrupted
+can't stop it halfway through.
 
 `remove-node X` works the same way, with `R_e' = R_e − X`. `X` is the only
 source and the remaining nodes are the destinations. The coordinator refuses
 to remove a node that isn't a member or is the last one. After step 4, `X`
 holds no keys and refuses everything with `MOVED e'`, so it can be shut down
 safely.
+
+**Bootstrap.** Storage nodes start fresh and own nothing. When the
+coordinator starts, it brings its `--node`s in with the same steps, as a
+change from epoch 0 and an empty ring to epoch 1: every snapshot is empty, so
+it is just `PREPARE 0 1` and `COMMIT 1`. The coordinator binds its port first
+but only accepts connections after the bootstrap, so no router or
+`cluster-ctl` ever sees epoch 0. If a node isn't fresh (for example, the
+coordinator was restarted while its nodes kept running), the bootstrap fails
+and the coordinator exits with an error.
 
 One key `k` moving from `A` to `N`:
 
@@ -270,11 +300,18 @@ loop:
     owner = view.ring.owner(k)
     match send(owner, cmd):
         normal reply                   -> return it
-        -MOVED n / -TRYAGAIN n         -> if n > view.epoch: refresh the ring
+        -MOVED n / -TRYAGAIN n         -> if n > router's current epoch: refresh the ring
                                           sleep(backoff); continue
         connect failed (nothing sent)  -> refresh the ring; sleep(backoff); continue
-        I/O error after sending        -> return an error (the outcome is unknown)
+        I/O error after sending        -> read:  refresh the ring; sleep(backoff); continue
+                                          write: return an error (the outcome is unknown)
 ```
+
+The refusal's epoch is compared with the router's *current* epoch rather than
+the one the attempt used, so a connection that was refused just after another
+connection refreshed doesn't fetch the ring again. A read (`GET`, `LRANGE`,
+`LLEN`, `EXISTS`) that loses its connection is retried, since running it
+twice is harmless.
 
 - Backoff starts at 1 ms and doubles up to 20 ms, with no limit on attempts.
   Every change finishes, and a change takes far less than a client's timeout.
@@ -322,11 +359,25 @@ How the races play out:
 7. **Two membership changes requested at once.** The second waits for the
    coordinator's change mutex, so changes never overlap.
 
+Each race has a test. Races 1 to 6 are played out step by step in
+`crates/tests/tests/races.rs`: a test coordinator sends `PREPARE`, `IMPORT`
+and `COMMIT` one at a time, and real routers and nodes talk over TCP in
+between, so the test can check that a request on a moving key is still
+waiting, and that a key that isn't moving is served at once. Race 7 is
+`two_changes_at_once_run_one_after_the_other` in
+`crates/tests/tests/membership.rs`, next to a test that pushes through two
+routers while a node is added and another removed, then checks that every
+acknowledged push is in its list exactly once. At the node level,
+`crates/node/src/tests.rs` covers every row of the ownership table and runs
+every order in which the coordinator's messages can reach two nodes,
+checking after each step that at most one node serves the moving key.
+
 ### Known limitations
 
 - **A removed node that has been shut down.** If a router's cached connection
-  to such a node fails after a command was sent, the router can't prove the
-  command didn't run, so it reports an error instead of retrying. In practice
+  to such a node fails after a write was sent, the router can't prove the
+  write didn't run, so it reports an error instead of retrying (a read is
+  retried). In practice
   the command almost certainly didn't run: after its `COMMIT` the node refuses
   everything, and anything it executed earlier was answered long before it was
   stopped. This costs availability in a narrow window and never costs
@@ -340,8 +391,10 @@ How the races play out:
   nodes not crashing and the network eventually delivering. All validation
   happens before the first `PREPARE`.
 - **A node added to the cluster must be empty.** A fresh node at epoch 0
-  accepts any `PREPARE`, and the coordinator checks `NODE.KEYCOUNT == 0` before
-  starting.
+  accepts any `PREPARE`, so the coordinator checks with `NODE.STATE` that it
+  holds no keys before starting. A node removed earlier can rejoin only while
+  the cluster is still at the epoch it was removed at. Otherwise it has to be
+  restarted, so that it starts empty at epoch 0.
 - **One lock for check + execute** serialises each node's commands. The key
   space already does that, but sharding it later would mean revisiting the
   argument above.
@@ -395,6 +448,13 @@ target/release/mrc-coordinator --port 7000 --vnodes 100 \
 target/release/mrc-router --port 6379 --coordinator 127.0.0.1:7000 &
 ```
 
+Start the nodes before the coordinator: it brings them in at startup and
+gives up if one hasn't answered within about 10 seconds. A node finds its
+keys by looking for its own address on the ring, which defaults to
+`BIND:PORT`. If the coordinator knows it by another name, or it binds
+`0.0.0.0`, pass that name with `--advertise HOST:PORT`. The coordinator
+refuses to add a node that gives a different name.
+
 Every binary takes `--help`.
 
 ### Use it with redis-cli
@@ -419,16 +479,63 @@ $ redis-cli -p 6379 exists greeting jobs missing
 ### cluster-ctl
 
 ```console
-$ target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+$ target/release/cluster-ctl status
 epoch: 1
 vnodes per node: 100
 storage nodes: 3
-  127.0.0.1:7001  39 keys
+  127.0.0.1:7001  57 keys
   127.0.0.1:7002  54 keys
-  127.0.0.1:7003  57 keys
+  127.0.0.1:7003  39 keys
 total keys: 150
 change in progress: none
 ```
+
+To add a node, start a fresh one and hand its address to `add-node`.
+`start-node.sh` picks a free port from 7101 up and prints the address:
+
+```console
+$ addr=$(./scripts/start-node.sh)
+$ target/release/cluster-ctl add-node "$addr"
+add-node 127.0.0.1:7101: done, epoch 2, 40 key(s) moved
+$ target/release/cluster-ctl status
+epoch: 2
+vnodes per node: 100
+storage nodes: 4
+  127.0.0.1:7001  46 keys
+  127.0.0.1:7002  40 keys
+  127.0.0.1:7003  24 keys
+  127.0.0.1:7101  40 keys
+total keys: 150
+change in progress: none
+```
+
+To remove one, `remove-node` it and stop it only once that has returned:
+
+```console
+$ target/release/cluster-ctl remove-node 127.0.0.1:7002
+remove-node 127.0.0.1:7002: done, epoch 3, 40 key(s) moved
+$ ./scripts/stop-node.sh 127.0.0.1:7002
+```
+
+`add-node` and `remove-node` exit 0 only once the change has finished: every
+key is on its new owner, and every other node has dropped its copy. They wait
+as long as the change takes. A change that can't be made (an address that is
+already a member, a node that doesn't answer or isn't empty, the last node)
+is refused before anything changes, with exit status 1 and the reason. One
+change runs at a time; a second one waits for the first.
+
+While a change is running, `status` shows what it is doing and how far it
+has got, and lists the joining or leaving node:
+
+```
+  127.0.0.1:7101  12 keys  (joining)
+total keys: 162
+change in progress: add-node 127.0.0.1:7101 (epoch 1 -> 2): copying keys, 12 of 40 keys copied
+  (until the switch, keys being moved are counted on both nodes)
+```
+
+The phases are `checking the nodes`, `freezing the keys that move`, `copying
+keys` and `switching to the new ring`.
 
 `--coordinator` defaults to `127.0.0.1:7000`. `status` gives up after 30
 seconds if nothing answers, so a wrong address fails instead of hanging.
@@ -440,9 +547,15 @@ request and reply, and checks the history for lost writes and lists that don't
 add up. `scripts/check.sh` wraps it:
 
 ```sh
-./scripts/check.sh smoke    # mrc-check against a single reference micro-redis
-./scripts/check.sh static   # restarts the cluster; both routers, traffic only
+./scripts/check.sh smoke       # mrc-check against a single reference micro-redis
+./scripts/check.sh static      # restarts the cluster; both routers, traffic only
+./scripts/check.sh one-router  # restarts the cluster; one router, add a node, then remove one
 ```
+
+`one-router` runs for 60 seconds: after 5 seconds it starts a node and adds
+it, 5 seconds later it removes `127.0.0.1:7001` and stops it, and the clients
+keep going until the end. It fails on any lost write, and on any error or
+timeout a client sees.
 
 Extra arguments go to `mrc-check run`, e.g. `./scripts/check.sh static
 --duration 1m`. Histories are saved in `run/history/` and can be re-checked
@@ -455,3 +568,14 @@ target/release/mrc-check run \
   --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
   --schedule ""
 ```
+
+### Tests
+
+```sh
+cargo test --workspace
+```
+
+Besides unit tests in each crate, `crates/tests` starts whole clusters
+(nodes, coordinator, routers) inside the test process on ephemeral ports.
+See the end of [Ownership checks and stale routers](#ownership-checks-and-stale-routers)
+for which test covers which race.
