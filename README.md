@@ -81,8 +81,270 @@ The next command opens a fresh connection.
 | coordinator | `PING` | `PONG` |
 | node | `NODE.KEYCOUNT` | number of keys the node holds |
 
-Live membership changes (`cluster-ctl add-node` / `remove-node`) are not
-implemented yet; the coordinator rejects them with an error.
+Live membership changes (`cluster-ctl add-node` / `remove-node`) follow the
+protocol described in the next section. Until it is wired in, the coordinator
+rejects them with an error.
+
+## Migration protocol
+
+Membership changes use **freeze, copy, flip**, where the frozen set is exactly
+the keys whose owner changes. A frozen key can't change, so its snapshot is
+final as soon as it is taken, and there is no catch-up phase to get wrong. At
+every instant at most one node is willing to serve a given key. While a key is
+being copied, no node serves it and commands on it stall. Keys that aren't
+moving are never frozen and never refused.
+
+### Node state and the ownership check
+
+```
+Stable { epoch, ring }
+Moving { epoch, ring, next_epoch, next_ring }
+```
+
+A fresh node starts as `Stable { epoch: 0, ring: empty }` and owns nothing.
+
+The ownership state sits behind one mutex. Every client command takes it, runs
+the ownership check, executes against the key space, and only then releases
+it. Command execution is synchronous, so the lock is never held across an
+`.await`. This makes "check + execute" atomic with respect to `PREPARE` and
+`COMMIT`, and the correctness argument below depends on it. It costs nothing
+in throughput, because the key space already serialises every operation on a
+single mutex.
+
+The check uses the key's ring position, not whether the key exists, so a `SET`
+that would create a key in a moving range is refused too:
+
+| State  | `ring.owner(k) == self` | `next_ring.owner(k) == self` | Result |
+|--------|------|------|--------|
+| Stable | yes  | n/a  | serve |
+| Stable | no   | n/a  | `-MOVED <epoch>` |
+| Moving | yes  | yes  | serve (not moving) |
+| Moving | yes  | no   | `-TRYAGAIN <next_epoch>` (frozen, outgoing) |
+| Moving | no   | either | `-MOVED <epoch>` (incoming keys stay refused until `COMMIT`) |
+
+A refusal is returned *instead of* executing, so **a refused command never
+took effect**. That is what makes it safe for a router to retry a refused
+`RPUSH`. A multi-key `EXISTS` is refused as a whole if any of its keys would
+be.
+
+### Coordinator state
+
+The coordinator holds the published `epoch` and `ring`, plus the change in
+progress (kind, address, epochs, phase, keys copied) for `cluster-ctl status`.
+Membership changes are serialised by an async mutex: a second `add-node` or
+`remove-node` waits its turn, and its `cluster-ctl` blocks until both changes
+have finished.
+
+Invariant **C**: the coordinator's published epoch is at least every node's
+committed epoch. It holds because the coordinator publishes `e'` before it
+sends any `COMMIT` for `e'`.
+
+### Messages
+
+All messages are RESP2 arrays of bulk strings.
+
+| Message | From → to | Effect | Reply |
+|---|---|---|---|
+| `NODE.PREPARE <e> <e'> <vnodes> <node>...` | coordinator → every node in the old and new rings | Under the lock: require `Stable { epoch: e }` (or a fresh node at epoch 0), become `Moving { e, ring, e', ring' }`, and snapshot every held key with `ring.owner == self && ring'.owner != self`. Freezing and snapshotting happen in one critical section. | the snapshot: an array of `[key, "string", value]` / `[key, "list", [items...]]` |
+| `NODE.IMPORT <e'> <key> S <value> <key> L <n> <item>... ...` | coordinator → each destination | Require `Moving { next_epoch: e' }`, then store each key, replacing any existing value. | `OK` |
+| `NODE.COMMIT <e'>` | coordinator → every node in the old and new rings | Under the lock: become `Stable { e', ring' }`, then delete every held key with `ring'.owner != self`. | `OK` |
+| `NODE.STATE` | coordinator, debugging | none | `[epoch, next_epoch or -1, keycount]` |
+
+Every message is idempotent, so the coordinator can resend after a connection
+error:
+
+- A repeated `PREPARE` for the epoch a node is already moving to returns the
+  same snapshot, because frozen keys can't have changed.
+- `IMPORT` replaces whole values.
+- `COMMIT` for the node's current epoch returns `OK`.
+
+A `PREPARE` or `COMMIT` for any other epoch can only be a bug, so the node
+returns an error and the coordinator logs it and stops the change.
+
+The coordinator relays the data itself: the `PREPARE` reply becomes the
+`IMPORT` request. Nodes stay purely request/response and all orchestration is
+in one place, at the cost of one extra hop for the bytes.
+
+### One change, step by step
+
+`add-node N` takes the ring from `R_e` to `R_e' = R_e + N`, with `e' = e + 1`:
+
+0. The coordinator takes the change mutex and checks that `N` is not in
+   `R_e`, answers `PING`, and reports `NODE.KEYCOUNT == 0`. A failed check
+   refuses the change before anything has changed.
+1. `NODE.PREPARE e e' ring'` goes to every node in `R_e ∪ {N}`, in parallel.
+   Each old node freezes and returns its keys that now belong to `N`. `N` goes
+   from `Stable { 0 }` to `Moving { 0, empty, e', ring' }`, with an empty
+   snapshot.
+2. `NODE.IMPORT e' <every returned key>` goes to `N`, in batches.
+3. Once every `IMPORT` is acknowledged, the coordinator publishes
+   `(e', ring')`, and `CLUSTER.RING` starts returning `e'`.
+4. `NODE.COMMIT e'` goes to every node in `R_e ∪ {N}`, in parallel. Each old
+   node becomes `Stable { e' }` and deletes the keys it gave away. `N` becomes
+   `Stable { e' }` and starts serving.
+5. Once every `COMMIT` is acknowledged, the coordinator clears the change,
+   releases the mutex and replies `OK`.
+
+`remove-node X` works the same way, with `R_e' = R_e − X`. `X` is the only
+source and the remaining nodes are the destinations. The coordinator refuses
+to remove a node that isn't a member or is the last one. After step 4, `X`
+holds no keys and refuses everything with `MOVED e'`, so it can be shut down
+safely.
+
+One key `k` moving from `A` to `N`:
+
+```
+            A (old owner)               N (new owner)            who serves k
+ t0  Stable{e}  serves k           Stable{0}  MOVED 0            A
+ t1  PREPARE: freeze + snapshot k                                nobody
+     (A: TRYAGAIN e')
+ t2                                PREPARE: Moving{0 → e'}       nobody
+ t3                                IMPORT k = latest value       nobody (N: MOVED 0)
+ t4  coordinator publishes e'
+ t5  COMMIT: Stable{e'}, drop k                                  nobody (A: MOVED e')
+ t6                                COMMIT: Stable{e'}            N
+```
+
+`t1` and `t2` can happen in either order, and so can `t5` and `t6`. Every
+ordering is safe. The causal chain that matters is: **`A` freezes `k` → `A`'s
+snapshot → `IMPORT` at `N` acknowledged → coordinator sends `COMMIT` → `N`
+serves `k`**.
+
+### Why no acknowledged write is lost
+
+Only a node that executed a write can acknowledge it. A node executes a write
+to `k` only if, at that moment and under its lock, it serves `k`.
+
+The argument is by induction over changes. Suppose that before change `e → e'`
+the state held by `A = owner_e(k)` reflects every acknowledged write to `k`.
+
+- If `k` doesn't move, `A` keeps serving it throughout and nothing changes.
+- If `k` moves to `B`, every write `A` executed on `k` ran before `A`'s
+  `PREPARE` took the lock, because after `PREPARE` `A` never serves `k` again
+  (first `TRYAGAIN`, then `MOVED`). The snapshot is taken in that same critical
+  section, so it reflects all of those writes. `B` stores the snapshot before
+  acknowledging `IMPORT`, and serves `k` only after `COMMIT`, which the
+  coordinator sends only after every `IMPORT` is acknowledged. So every write
+  `B` executes on `k` builds on a state that already includes the earlier
+  ones. `A` deletes `k` only at its own `COMMIT`, by which time `B` already
+  holds the copy.
+
+The next change starts only after every node has acknowledged `COMMIT`, so the
+hypothesis holds again at `e'`. Once the cluster is quiet, a read reaches the
+current owner and sees the write, or a later one.
+
+For lists, the snapshot carries the whole list, and pushes at `B` append to
+it. No push is applied twice: each attempt a router makes is either refused,
+and so not executed, or executed and answered. Attempts that end in a
+connection error are not retried.
+
+### Why no key is served by two nodes
+
+A node serves `k` only if its committed ring maps `k` to it and `k` isn't
+outgoing in a pending move.
+
+Between changes, every node is `Stable` at the same epoch, because step 5
+waits for every `COMMIT`. So exactly one node serves `k`. During a change:
+
+- **`k` not moving:** its old and new owner are the same node, and no other
+  node owns `k` under either ring.
+- **`k` moving from `A` to `B`:** `A` serves `k` only before its `PREPARE` and
+  `B` only after its `COMMIT`, and `A`'s `PREPARE` causally precedes `B`'s
+  `COMMIT`. The two intervals don't overlap.
+- **A fresh node** (empty ring) and **a removed node** (ring without itself)
+  serve nothing.
+
+### Ownership checks and stale routers
+
+The node is the only authority on whether it serves a key. Routers don't send
+their epoch with commands: if a node owns `k` under its own lock and hasn't
+frozen it, it is the unique server of `k`. Serving the command is then correct
+whatever the router believed, so commands stay byte-for-byte what the client
+sent. A router's epoch decides only where it sends a command.
+
+A router handles a refusal like this:
+
+```
+loop:
+    view  = current view (one consistent snapshot)
+    owner = view.ring.owner(k)
+    match send(owner, cmd):
+        normal reply                   -> return it
+        -MOVED n / -TRYAGAIN n         -> if n > view.epoch: refresh the ring
+                                          sleep(backoff); continue
+        connect failed (nothing sent)  -> refresh the ring; sleep(backoff); continue
+        I/O error after sending        -> return an error (the outcome is unknown)
+```
+
+- Backoff starts at 1 ms and doubles up to 20 ms, with no limit on attempts.
+  Every change finishes, and a change takes far less than a client's timeout.
+- Each router runs at most one ring refresh at a time, and other connections
+  that hit a refusal wait for its result. A refresh never replaces the view
+  with an older epoch.
+- If any part of a split `EXISTS` is refused, the router refreshes and redoes
+  the whole `EXISTS`. It is read-only, so repeating it is harmless.
+- One client's commands are handled one at a time, so retries never reorder
+  them.
+
+How the races play out:
+
+1. **A write reaches the old owner during the copy.** If it arrives after
+   `PREPARE`, it gets `TRYAGAIN e'` and isn't executed. The router backs off
+   and retries, and after the flip the write lands at `B` exactly once. If it
+   arrived just before `PREPARE`, it was executed and is in the snapshot.
+2. **A write through a stale router after the flip.** `A` has committed and
+   answers `MOVED e'`. By invariant C, the router's refresh returns at least
+   `e'`, so the retry goes to `B`. If `A` hasn't committed yet, the router gets
+   `TRYAGAIN`, its refresh may still return `e` (publishing is step 3), and it
+   keeps retrying `A` until `A` commits. That wait is bounded by the change
+   itself.
+3. **A router paused (SIGSTOP) mid-request.** When the router stopped doesn't
+   matter. What matters is when the node *processes* the bytes, and the node
+   decides under its own lock at that moment:
+   - If the command was executed before the pause, it was executed before
+     `A`'s `PREPARE`, so it is in the snapshot and the reply waiting in the
+     socket is truthful.
+   - If it hadn't been processed yet, `A` handles it whenever it reads it:
+     before `PREPARE` it is served and copied, after `PREPARE` it is refused
+     and retried.
+4. **Two routers on different epochs.** `R1` (at `e'`) sends `k` to `B`, and
+   `R2` (at `e`) sends `k` to `A`. Before the flip, `A` serves and `B` refuses
+   with `MOVED e`, so `R1` backs off. After the flip, `B` serves and `A`
+   refuses, so `R2` refreshes. Real-time order is preserved: everything `A`
+   acknowledged came before the freeze, and everything `B` acknowledges comes
+   after the commit.
+5. **A router several epochs behind.** Every node it reaches refuses with its
+   own epoch. By invariant C, one refresh catches the router up completely.
+6. **A destination gets traffic before `COMMIT`** (from a router that
+   refreshed after step 3). It answers `MOVED <old epoch>`. That epoch is no
+   newer than the router's, so the router doesn't refresh. It backs off and
+   retries until the destination commits.
+7. **Two membership changes requested at once.** The second waits for the
+   coordinator's change mutex, so changes never overlap.
+
+### Known limitations
+
+- **A removed node that has been shut down.** If a router's cached connection
+  to such a node fails after a command was sent, the router can't prove the
+  command didn't run, so it reports an error instead of retrying. In practice
+  the command almost certainly didn't run: after its `COMMIT` the node refuses
+  everything, and anything it executed earlier was answered long before it was
+  stopped. This costs availability in a narrow window and never costs
+  correctness.
+- **The stall lasts for the whole copy.** All moving keys freeze together from
+  `PREPARE` to `COMMIT`. With small data sets that takes milliseconds. With
+  much more data, moving one vnode arc at a time would bound the stall, at the
+  cost of finer-grained epochs.
+- **No abort path.** Once `PREPARE` is sent, the coordinator only moves
+  forward, resending idempotent messages until they succeed. This relies on
+  nodes not crashing and the network eventually delivering. All validation
+  happens before the first `PREPARE`.
+- **A node added to the cluster must be empty.** A fresh node at epoch 0
+  accepts any `PREPARE`, and the coordinator checks `NODE.KEYCOUNT == 0` before
+  starting.
+- **One lock for check + execute** serialises each node's commands. The key
+  space already does that, but sharding it later would mean revisiting the
+  argument above.
 
 ## Running it
 
