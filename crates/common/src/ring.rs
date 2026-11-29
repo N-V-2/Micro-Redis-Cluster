@@ -1,9 +1,9 @@
 //! The consistent-hash ring.
 //!
-//! A key's position is the 64-bit xxh3 hash of its raw bytes with seed 0, as
-//! the handout requires. Each storage node owns `vnodes` positions (virtual
-//! nodes). A key belongs to the node that owns the first position at or after
-//! the key's own position, wrapping around past the top of the ring.
+//! A key's position is the 64-bit xxh3 hash of its raw bytes with seed 0.
+//! Each storage node owns `vnodes` positions (virtual nodes). A key belongs to
+//! the node that owns the first position at or after the key's own position,
+//! wrapping around past the top of the ring.
 //!
 //! The ring is a pure function of `(vnodes, set of node addresses)`: two
 //! processes that agree on those agree on the owner of every key. So between

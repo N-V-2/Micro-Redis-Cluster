@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Run mrc-check (built from the course tools) against the cluster.
+# Run mrc-check (built from the tools submodule) against the cluster.
 #
 #   ./scripts/check.sh [MODE] [extra mrc-check run flags...]
 #
-#   MODE        what runs                                          handout milestone
-#   smoke       the reference micro-redis alone, traffic only      checks the checker; passes today
-#   static      our cluster, both routers, traffic only            day 2: static cluster
-#   one-router  one router; add a node, then remove one            day 6: live add/remove
-#   full        both routers; pause one while a node is added      day 7, and what demo day runs
-#   demo        both routers, traffic only for 10 minutes, while   demo day
-#               you run cluster-ctl by hand in another terminal
+#   MODE        what runs                                          what it exercises
+#   smoke       the reference micro-redis alone, traffic only      the checker itself
+#   static      our cluster, both routers, traffic only            routing on a fixed ring
+#   one-router  one router; add a node, then remove one            live add/remove
+#   full        both routers; pause one while a node is added      stale routers catching up
+#   demo        both routers, traffic only for 10 minutes, while   membership changes made
+#               you run cluster-ctl by hand in another terminal    by hand
 #
 # static, one-router and full restart the cluster first, so every run starts
 # from the same membership (MRC_REUSE_CLUSTER=1 skips that). demo uses the
