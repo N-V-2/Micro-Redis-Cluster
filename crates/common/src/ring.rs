@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use micro_redis::Frame;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Where `key` sits on the ring: xxh3-64 of its raw bytes, seed 0.
@@ -110,6 +111,45 @@ impl Ring {
             .next()
             .or_else(|| self.points.iter().next())
             .map(|(_, node)| node.as_str())
+    }
+
+    /// The ring as the coordinator hands it out: `[epoch, vnodes, node, ...]`.
+    /// That's all another process needs to rebuild it, since the ring depends
+    /// only on the vnode count and the set of nodes.
+    pub fn to_frame(&self, epoch: u64) -> Frame {
+        let mut items = vec![
+            Frame::Integer(epoch as i64),
+            Frame::Integer(self.vnodes as i64),
+        ];
+        items.extend(self.nodes().map(|node| Frame::bulk(node.to_string())));
+        Frame::Array(items)
+    }
+
+    /// The inverse of [`Ring::to_frame`]: the epoch and the ring.
+    pub fn from_frame(frame: &Frame) -> Result<(u64, Ring), String> {
+        let items = match frame {
+            Frame::Array(items) => items,
+            Frame::Error(msg) => return Err(msg.clone()),
+            other => return Err(format!("expected an array, got {other:?}")),
+        };
+        let (epoch, vnodes) = match items.as_slice() {
+            [Frame::Integer(e), Frame::Integer(v), ..] if *e >= 0 && *v >= 1 => {
+                (*e as u64, *v as usize)
+            }
+            _ => return Err(format!("expected [epoch, vnodes, node...], got {items:?}")),
+        };
+        let mut nodes = Vec::with_capacity(items.len() - 2);
+        for item in &items[2..] {
+            match item {
+                Frame::Bulk(b) => nodes.push(
+                    std::str::from_utf8(b)
+                        .map_err(|_| "node address is not UTF-8".to_string())?
+                        .to_string(),
+                ),
+                other => return Err(format!("expected a node address, got {other:?}")),
+            }
+        }
+        Ok((epoch, Ring::with_nodes(vnodes, nodes)))
     }
 
     fn rebuild(&mut self) {
@@ -216,6 +256,27 @@ mod tests {
             }
             assert_ne!(now, gone);
         }
+    }
+
+    #[test]
+    fn frame_round_trip() {
+        let ring = Ring::with_nodes(37, nodes(3));
+        let (epoch, back) = Ring::from_frame(&ring.to_frame(9)).unwrap();
+        assert_eq!(epoch, 9);
+        assert_eq!(back, ring);
+
+        let (_, empty) = Ring::from_frame(&Ring::new(5).to_frame(1)).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.vnodes(), 5);
+
+        assert!(Ring::from_frame(&Frame::error("ERR nope")).is_err());
+        assert!(Ring::from_frame(&Frame::Array(vec![Frame::Integer(1)])).is_err());
+        let bad_node = Frame::Array(vec![
+            Frame::Integer(1),
+            Frame::Integer(1),
+            Frame::Integer(7),
+        ]);
+        assert!(Ring::from_frame(&bad_node).is_err());
     }
 
     #[test]

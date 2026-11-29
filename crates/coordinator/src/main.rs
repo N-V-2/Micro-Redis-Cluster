@@ -108,16 +108,10 @@ async fn handle(request: Frame, state: &Shared) -> Frame {
     }
 }
 
-/// `[epoch, vnodes, node, node, ...]`. That's enough to rebuild the ring,
-/// since the ring depends only on the vnode count and the set of nodes.
+/// `[epoch, vnodes, node, node, ...]`; see [`Ring::to_frame`].
 fn ring_reply(state: &Shared) -> Frame {
     let st = lock(state);
-    let mut items = vec![
-        Frame::Integer(st.epoch as i64),
-        Frame::Integer(st.ring.vnodes() as i64),
-    ];
-    items.extend(st.ring.nodes().map(|node| Frame::bulk(node.to_string())));
-    Frame::Array(items)
+    st.ring.to_frame(st.epoch)
 }
 
 /// The report `cluster-ctl status` prints.

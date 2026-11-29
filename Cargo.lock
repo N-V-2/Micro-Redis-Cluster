@@ -224,6 +224,7 @@ dependencies = [
 name = "mrc-router"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "micro-redis",
  "mrc-common",
