@@ -203,6 +203,7 @@ dependencies = [
 name = "mrc-coordinator"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "micro-redis",
  "mrc-common",
@@ -228,6 +229,19 @@ dependencies = [
  "clap",
  "micro-redis",
  "mrc-common",
+ "tokio",
+]
+
+[[package]]
+name = "mrc-tests"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "micro-redis",
+ "mrc-common",
+ "mrc-coordinator",
+ "mrc-node",
+ "mrc-router",
  "tokio",
 ]
 
