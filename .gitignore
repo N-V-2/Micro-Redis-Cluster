@@ -5,3 +5,7 @@ mrc-history-*.jsonl
 .DS_Store
 .idea/
 .vscode/
+
+# Local only: notes, the spec, and Claude Code instructions.
+/docs/
+/CLAUDE.md

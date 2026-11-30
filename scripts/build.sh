@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build everything in release mode, into target/release/:
 #   - our binaries: mrc-coordinator, mrc-node, mrc-router, cluster-ctl
-#   - from the course tools submodule: mrc-check and the reference micro-redis
+#   - from the tools submodule: mrc-check and the reference micro-redis
 # Extra arguments go to the first cargo build (e.g. ./scripts/build.sh --verbose).
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$ROOT"
 
 if [ ! -f "$TOOLS/Cargo.toml" ]; then
-  log "fetching the course tools (git submodule)"
+  log "fetching the tools (git submodule)"
   git submodule update --init --recursive
 fi
 
