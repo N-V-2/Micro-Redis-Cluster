@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use micro_redis::db::Value;
 use micro_redis::{Client, Frame};
+use mrc_coordinator::Coordinator;
 use mrc_node::Node;
 use mrc_tests::*;
 use tokio::net::TcpListener;
@@ -288,4 +289,48 @@ async fn status_reports_epoch_nodes_and_keys() {
     assert!(text.contains(&format!("  {added}  ")), "{text}");
     assert!(text.contains("total keys: 20\n"), "{text}");
     assert!(text.contains("change in progress: none\n"), "{text}");
+}
+
+/// A coordinator started on nodes that already belong to a cluster (say it
+/// was restarted while they kept running) fails at once with a clear error,
+/// instead of waiting or taking them over.
+#[tokio::test]
+async fn a_coordinator_refuses_to_start_on_nodes_already_in_a_cluster() {
+    let cluster = Cluster::start(2).await;
+    let (router, _) = start_router(&cluster.addr).await;
+    ask(&router, &["SET", "k", "v"]).await;
+    let mut nodes: Vec<String> = cluster.nodes.iter().map(|n| n.addr().to_string()).collect();
+
+    let restarted = Coordinator::new(VNODES);
+    let started = tokio::time::timeout(Duration::from_secs(2), restarted.bootstrap(nodes.clone()))
+        .await
+        .expect("should fail at once, not wait");
+    let msg = started.expect_err("the nodes aren't fresh");
+    assert!(msg.contains("already at epoch 1"), "{msg}");
+    assert!(msg.contains("restart the nodes"), "{msg}");
+    assert_eq!(restarted.ring().0, 0, "nothing was taken over");
+
+    // A fresh node next to one in the middle of a change: refused as well,
+    // before anything is sent to the fresh one.
+    let fresh = start_node().await;
+    let moving = start_node().await;
+    let ring = mrc_common::Ring::with_nodes(VNODES, [moving.addr()]);
+    let prepare = mrc_common::proto::prepare_args(0, 1, &ring);
+    Client::connect(moving.addr())
+        .await
+        .unwrap()
+        .command(prepare)
+        .await
+        .unwrap();
+    nodes = vec![fresh.addr().to_string(), moving.addr().to_string()];
+    let msg = Coordinator::new(VNODES).bootstrap(nodes).await.unwrap_err();
+    assert!(msg.contains("in the middle of a change"), "{msg}");
+    let Frame::Array(state) = ask(fresh.addr(), &["NODE.STATE"]).await else {
+        panic!("NODE.STATE should be an array")
+    };
+    assert_eq!(
+        state[..2],
+        [Frame::Integer(0), Frame::Integer(-1)],
+        "the fresh node is untouched"
+    );
 }

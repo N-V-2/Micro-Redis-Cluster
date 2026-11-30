@@ -30,6 +30,14 @@ for port in $NODE_PORTS; do expect_up "node-$port" "$port"; done
 start_bg coordinator "$BIN/mrc-coordinator" --bind "$HOST" --port "$COORD_PORT" \
   --vnodes "$VNODES" ${node_args[@]+"${node_args[@]}"}
 expect_up coordinator "$COORD_PORT"
+# The coordinator binds its port before bringing the nodes in, and only
+# answers once they are in. If it can't (say a node already belongs to another
+# cluster), it exits, and this connection is reset instead of answered.
+if ! "$BIN/cluster-ctl" --coordinator "$COORD" status >/dev/null 2>&1; then
+  log "the coordinator didn't come up. Last lines of $RUN/coordinator.log:"
+  tail -n 20 "$RUN/coordinator.log" >&2 || true
+  die "coordinator failed to start"
+fi
 
 for port in $ROUTER_PORTS; do
   start_bg "router-$port" "$BIN/mrc-router" --bind "$HOST" --port "$port" --coordinator "$COORD"

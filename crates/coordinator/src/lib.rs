@@ -48,6 +48,8 @@ use tokio::task::JoinSet;
 
 /// How long one message to a node may take before it is sent again.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the bootstrap waits, in all, for initial nodes to answer.
+const BOOTSTRAP_WAIT: Duration = Duration::from_secs(10);
 /// Roughly how many RESP arguments go in one `NODE.IMPORT`.
 const IMPORT_BATCH_ARGS: usize = 10_000;
 
@@ -128,8 +130,12 @@ impl Coordinator {
         (st.epoch, st.ring.clone())
     }
 
-    /// Take fresh nodes into the cluster at epoch 1. Waits for each node to
-    /// answer, since they may still be starting.
+    /// Take fresh nodes into the cluster at epoch 1.
+    ///
+    /// Nodes that don't answer yet may still be starting, so they get
+    /// [`BOOTSTRAP_WAIT`] in all. A node that answers but isn't fresh (it
+    /// already belongs to a cluster, typically because the coordinator was
+    /// restarted while its nodes kept running) fails the bootstrap at once.
     pub async fn bootstrap(&self, nodes: Vec<String>) -> Result<String, String> {
         let _turn = self.changes.lock().await;
         let (epoch, ring) = self.ring();
@@ -137,17 +143,21 @@ impl Coordinator {
             return Err("already bootstrapped".into());
         }
         let next = Ring::with_nodes(ring.vnodes(), nodes.iter().cloned());
+        let deadline = tokio::time::Instant::now() + BOOTSTRAP_WAIT;
         for node in next.nodes() {
             let mut attempt = 0u32;
             loop {
                 match check_node(node, 0, true).await {
                     Ok(()) => break,
-                    Err(e) if e.unreachable && attempt < 100 => {
+                    Err(e) if e.unreachable && tokio::time::Instant::now() < deadline => {
                         if attempt.is_multiple_of(10) {
                             eprintln!("waiting for {node}: {}", e.msg);
                         }
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(e) if e.unreachable => {
+                        return Err(format!("{} (gave up after {BOOTSTRAP_WAIT:?})", e.msg))
                     }
                     Err(e) => return Err(e.msg),
                 }
@@ -488,8 +498,17 @@ struct CheckError {
 /// change, is at epoch `epoch` (a joining node may instead be fresh, at
 /// epoch 0, and must hold no keys) and calls itself `addr`.
 async fn check_node(addr: &str, epoch: u64, joining: bool) -> Result<(), CheckError> {
+    // Epoch 0 means the coordinator is bootstrapping: every node must be fresh.
+    let bootstrap = epoch == 0;
     let wrong = |msg: String| CheckError {
-        msg: format!("{addr}: {msg}"),
+        msg: if bootstrap {
+            format!(
+                "{addr}: {msg}. A coordinator starts only on fresh, empty storage nodes; \
+                 if it was restarted while its nodes kept running, restart the nodes too"
+            )
+        } else {
+            format!("{addr}: {msg}")
+        },
         unreachable: false,
     };
     let reply = call(
@@ -523,6 +542,11 @@ async fn check_node(addr: &str, epoch: u64, joining: bool) -> Result<(), CheckEr
         )));
     }
     if joining {
+        if bootstrap && node_epoch != 0 {
+            return Err(wrong(format!(
+                "the node is already at epoch {node_epoch}, so it belongs to a cluster already"
+            )));
+        }
         if keys != 0 {
             return Err(wrong(format!(
                 "a joining node must be empty, it holds {keys} keys"
