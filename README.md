@@ -218,8 +218,11 @@ change from epoch 0 and an empty ring to epoch 1: every snapshot is empty, so
 it is just `PREPARE 0 1` and `COMMIT 1`. The coordinator binds its port first
 but only accepts connections after the bootstrap, so no router or
 `cluster-ctl` ever sees epoch 0. If a node isn't fresh (for example, the
-coordinator was restarted while its nodes kept running), the bootstrap fails
-and the coordinator exits with an error.
+coordinator was restarted while its nodes kept running), the coordinator
+exits at once with an error naming the node and its epoch, and takes over
+nothing. A node that doesn't answer gets 10 seconds, after which the
+coordinator exits too. `start-cluster.sh` waits until the coordinator
+actually answers, and stops with the coordinator's log if it exited instead.
 
 One key `k` moving from `A` to `N`:
 
@@ -449,7 +452,8 @@ target/release/mrc-router --port 6379 --coordinator 127.0.0.1:7000 &
 ```
 
 Start the nodes before the coordinator: it brings them in at startup and
-gives up if one hasn't answered within about 10 seconds. A node finds its
+gives up if one hasn't answered within 10 seconds. The nodes must be fresh;
+to restart the coordinator, restart its nodes too. A node finds its
 keys by looking for its own address on the ring, which defaults to
 `BIND:PORT`. If the coordinator knows it by another name, or it binds
 `0.0.0.0`, pass that name with `--advertise HOST:PORT`. The coordinator
@@ -525,7 +529,8 @@ is refused before anything changes, with exit status 1 and the reason. One
 change runs at a time; a second one waits for the first.
 
 While a change is running, `status` shows what it is doing and how far it
-has got, and lists the joining or leaving node:
+has got, and lists the joining or leaving node. Example output (part of it,
+partway through copying; the numbers are illustrative):
 
 ```
   127.0.0.1:7101  12 keys  (joining)
