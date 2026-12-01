@@ -555,12 +555,26 @@ add up. `scripts/check.sh` wraps it:
 ./scripts/check.sh smoke       # mrc-check against a single reference micro-redis
 ./scripts/check.sh static      # restarts the cluster; both routers, traffic only
 ./scripts/check.sh one-router  # restarts the cluster; one router, add a node, then remove one
+./scripts/check.sh full        # restarts the cluster; both routers, one paused while a node is added
 ```
 
 `one-router` runs for 60 seconds: after 5 seconds it starts a node and adds
 it, 5 seconds later it removes `127.0.0.1:7001` and stops it, and the clients
 keep going until the end. It fails on any lost write, and on any error or
 timeout a client sees.
+
+`full` runs the same schedule with clients on both routers, and also sends
+`SIGSTOP` to the router on 6380 just before the add and `SIGCONT` 2 seconds
+later. The paused router wakes up with a ring one epoch old and requests
+already sitting in its sockets: they go to the old owner, get `MOVED`, and are
+retried after a refresh (race 3 and race 2 above). Clients of that router see
+the pause as about 2 seconds of extra latency, never as an error.
+
+`--strict` additionally fails on stale reads and on list contents or lengths
+that a linearizable store couldn't have returned. The cluster doesn't promise
+linearizability, but `full --strict` passes as well: a moving key is refused,
+not served, between `PREPARE` and `COMMIT`, so in practice reads don't go
+back in time across a move.
 
 Extra arguments go to `mrc-check run`, e.g. `./scripts/check.sh static
 --duration 1m`. Histories are saved in `run/history/` and can be re-checked
