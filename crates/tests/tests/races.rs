@@ -263,6 +263,36 @@ async fn a_router_ahead_of_the_destination_waits_for_its_commit() {
     assert_eq!(finish(get).await, Frame::bulk("v"));
 }
 
+/// Race 8: a node is removed and shut down, and a router that hasn't heard
+/// sends a write on its open connection to it. The router can tell from the
+/// new ring that the write never ran, and sends it to the new owner, once.
+#[tokio::test]
+async fn a_write_to_a_node_removed_and_stopped_goes_to_the_new_owner() {
+    let mut x = StoppableNode::start().await;
+    let b = start_node().await;
+    let coord = ManualCoordinator::start(&[&x.node, &b]).await;
+    let r1 = coord.ring();
+    let r2 = Ring::with_nodes(VNODES, [b.addr()]);
+    let k = key_from_to(&r1, &r2, x.node.addr(), b.addr(), 0);
+
+    let (router, r) = start_router(&coord.addr).await;
+    let mut client = Conn::open(&router).await;
+    assert_eq!(client.ask(&["RPUSH", &k, "1"]).await, Frame::Integer(1));
+
+    coord.prepare(&x.node, 1, 2, &r2).await;
+    coord.prepare(&b, 1, 2, &r2).await;
+    coord.import(&b, 2).await;
+    coord.publish(2, &r2);
+    coord.commit(&x.node, 2).await;
+    coord.commit(&b, 2).await;
+    x.stop().await;
+
+    assert_eq!(r.epoch(), 1, "nothing has told the router yet");
+    assert_eq!(client.ask(&["RPUSH", &k, "2"]).await, Frame::Integer(2));
+    assert_eq!(b.peek(k.as_bytes()), list(&["1", "2"]));
+    assert_eq!(r.epoch(), 2);
+}
+
 /// A multi-key EXISTS that touches a moving key waits for the change as a
 /// whole; one that touches only keys that stay is answered at once.
 #[tokio::test]

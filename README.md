@@ -76,9 +76,11 @@ they were sent, and a slow client never blocks another. A node may refuse a
 command because the router's ring is out of date; the router then catches up
 and retries, as described in [Ownership checks and stale
 routers](#ownership-checks-and-stale-routers). If a node connection fails
-after a write was sent, the write is answered with an error and not retried,
-because the node may already have applied it (re-running an `RPUSH` would
-duplicate its values). The next command opens a fresh connection.
+after a write was sent, the write is retried only if the node has been removed
+from the ring, which proves it never ran (see [Writes to a node that was just
+stopped](#writes-to-a-node-that-was-just-stopped)). Otherwise the client gets
+an error, because the node may have applied the write and re-running an
+`RPUSH` would duplicate its values. The next command opens a fresh connection.
 
 ### Internal commands
 
@@ -199,7 +201,8 @@ in one place, at the cost of one extra hop for the bytes.
    `(e', ring')`, and `CLUSTER.RING` starts returning `e'`.
 4. `NODE.COMMIT e'` goes to every node in `R_e ∪ {N}`, in parallel. Each old
    node becomes `Stable { e' }` and deletes the keys it gave away. `N` becomes
-   `Stable { e' }` and starts serving.
+   `Stable { e' }` and starts serving. A node that is leaving the ring answers
+   only once the replies to all the writes it executed are in their sockets.
 5. Once every `COMMIT` is acknowledged, the coordinator clears the change,
    releases the mutex and replies with a one-line summary, and `cluster-ctl`
    exits 0.
@@ -269,8 +272,8 @@ current owner and sees the write, or a later one.
 
 For lists, the snapshot carries the whole list, and pushes at `B` append to
 it. No push is applied twice: each attempt a router makes is either refused,
-and so not executed, or executed and answered. Attempts that end in a
-connection error are not retried.
+and so not executed, or executed and answered. An attempt that ends in a
+connection error is retried only if it can't have executed.
 
 ### Why no key is served by two nodes
 
@@ -308,7 +311,9 @@ loop:
                                           sleep(backoff); continue
         connect failed (nothing sent)  -> refresh the ring; sleep(backoff); continue
         I/O error after sending        -> read:  refresh the ring; sleep(backoff); continue
-                                          write: return an error (the outcome is unknown)
+                                          write: fetch the ring again; if the node is
+                                                 gone from it: sleep(backoff); continue
+                                                 else return an error (outcome unknown)
 ```
 
 The refusal's epoch is compared with the router's *current* epoch rather than
@@ -362,8 +367,10 @@ How the races play out:
    retries until the destination commits.
 7. **Two membership changes requested at once.** The second waits for the
    coordinator's change mutex, so changes never overlap.
+8. **A write to a node that was removed and stopped**, through a router that
+   hasn't heard of the removal. See the next section.
 
-Each race has a test. Races 1 to 6 are played out step by step in
+Each race has a test. Races 1 to 6 and 8 are played out step by step in
 `crates/tests/tests/races.rs`: a test coordinator sends `PREPARE`, `IMPORT`
 and `COMMIT` one at a time, and real routers and nodes talk over TCP in
 between, so the test can check that a request on a moving key is still
@@ -376,18 +383,45 @@ acknowledged push is in its list exactly once. At the node level,
 every order in which the coordinator's messages can reach two nodes,
 checking after each step that at most one node serves the moving key.
 
+### Writes to a node that was just stopped
+
+`remove-node X` returns and the operator stops `X`. A router that still has the
+old ring sends a write over its open connection to `X`, and the connection is
+dead. The router can't tell "never ran" from "ran, but the reply was lost" by
+looking at the socket, so `X` makes the second case impossible:
+
+- `X` counts the writes it has executed whose replies aren't flushed to the
+  socket yet. The count goes up under the ownership lock, together with the
+  execution, and down after the flush. When `X` is leaving, it answers
+  `COMMIT` only at zero. After `PREPARE` a leaving node executes nothing, so the
+  count can only fall. A node that stays doesn't wait.
+- A router whose write lost its connection fetches the ring with a request that
+  starts after the loss. An answer already on its way could predate the
+  removal, so it isn't reused. If `X` is gone from the ring, the write is
+  retried. If it isn't, or the coordinator can't be reached, the client gets an
+  error.
+
+Suppose `X` executed the write. That was before `PREPARE`, and `X` was stopped
+only after its `COMMIT` was acknowledged, so after the reply was in the socket.
+A router has one request in flight per connection, so `X` had nothing unread
+when it exited, and the reply reaches the router before the end of the stream.
+The router would have seen a reply, not a lost connection. So a write that was
+lost with a removed node never ran, and retrying it is safe.
+
+`crates/node/src/tests.rs` covers the wait in `COMMIT`, `crates/router/src/tests.rs`
+the retry decision and the stale fetch, and `crates/tests/tests/races.rs` the
+whole sequence with a node that is really shut down.
+
 ### Known limitations
 
-- **A write to a node that was just removed and stopped can fail.** If a
-  router hasn't heard of the removal and its open connection to the node fails
-  after a write was sent, the router can't prove the write didn't run. It
-  answers with an error instead of retrying, because re-running an `RPUSH` could
-  duplicate its values (a read is retried). `check.sh full` is therefore flaky:
-  it usually passes, but 2 of 5 runs on one day failed with `ERR storage node
-  127.0.0.1:7001 is unreachable`. With repeated adds and removes at 200 requests
-  per second, all 3 one-minute runs failed, with 171 such errors over about 200
-  removals. No acknowledged write was lost in any of them: it costs
-  availability, not correctness.
+- **A node restarted at the same address.** If a node is removed, stopped,
+  restarted and added again at the same address before a stale router notices,
+  a write lost with the old process is answered with an error, because the
+  address is on the ring again. It costs availability, never correctness.
+- **A dropped connection during a removal.** If the network broke a router's
+  connection to a leaving node between the new ring being published and the
+  node's `COMMIT`, a write could be retried although it ran. The protocol
+  assumes connections to live nodes don't break.
 - **The stall lasts for the whole copy.** All moving keys freeze together from
   `PREPARE` to `COMMIT`. With small data sets that takes milliseconds. With
   much more data, moving one vnode arc at a time would bound the stall, at the
@@ -752,6 +786,7 @@ nothing but the coordinator's ring, so more of them, with clients spread
 across them, should add throughput until the nodes or the cores run out. That
 isn't measured here.
 
-The migration numbers were measured with a node that also waits for its unsent
-replies before acknowledging `COMMIT`, a change that isn't part of this
-version. Runs without it gave the same latencies within noise.
+The migration numbers were measured with the node that waits for its unsent
+replies before acknowledging `COMMIT`. The router numbers were measured just
+before that change, which also makes the node flush after every write, so they
+don't include its cost.

@@ -17,6 +17,14 @@
 //! Command execution is synchronous, so the lock is never held across an
 //! `.await`. Lock order is always ownership state, then key space.
 //!
+//! # Leaving the cluster
+//!
+//! Once `remove-node` has returned, the operator may stop the node, and a
+//! router may then find its connection dead. The router retries the write if
+//! the node is off the ring, which is only safe if every write this node ever
+//! executed has been answered. So a node that is leaving answers `COMMIT` only
+//! after the replies to all its writes are in the sockets (see [`Unsent`]).
+//!
 //! # Internal commands
 //!
 //! | Command | Reply |
@@ -43,6 +51,7 @@ use micro_redis::{Db, Frame};
 use mrc_common::proto::{self, Entry, Refusal};
 use mrc_common::{net, Ring};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 /// Which keys this node serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +118,26 @@ pub struct Node {
     me: String,
     state: Mutex<Ownership>,
     db: Db,
+    /// How many executed writes have replies that aren't in a socket yet.
+    unsent: Arc<watch::Sender<usize>>,
+}
+
+/// Held from a write's execution until its reply has been flushed. Dropping
+/// it, also when the connection breaks, counts the write as answered.
+#[derive(Debug)]
+pub struct Unsent(Arc<watch::Sender<usize>>);
+
+impl Unsent {
+    fn new(count: &Arc<watch::Sender<usize>>) -> Unsent {
+        count.send_modify(|n| *n += 1);
+        Unsent(count.clone())
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl Node {
@@ -122,6 +151,7 @@ impl Node {
                 ring: Ring::new(1),
             }),
             db: Db::new(),
+            unsent: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -142,16 +172,25 @@ impl Node {
 
     /// Run one request and return its reply.
     pub fn handle(&self, request: Frame) -> Frame {
+        self.execute(request).0
+    }
+
+    /// Run one request. If it was a write that executed, the caller must hold
+    /// on to the [`Unsent`] until the reply has been flushed.
+    pub fn execute(&self, request: Frame) -> (Frame, Option<Unsent>) {
         let name = net::command_name(&request).unwrap_or_default();
         if name.starts_with("NODE.") {
             let Some(args) = net::request_args(&request) else {
-                return Frame::error("ERR Protocol error: expected an array of bulk strings");
+                return (
+                    Frame::error("ERR Protocol error: expected an array of bulk strings"),
+                    None,
+                );
             };
-            return self.internal(&name, &args);
+            return (self.internal(&name, &args), None);
         }
         let cmd = match Command::parse(request) {
             Ok(cmd) => cmd,
-            Err(err) => return err,
+            Err(err) => return (err, None),
         };
         let state = self.lock();
         // A multi-key EXISTS is refused as a whole if any key would be. The
@@ -162,9 +201,30 @@ impl Node {
             .filter_map(|key| state.refusal(&self.me, key))
             .max_by_key(|r| r.epoch());
         match refusal {
-            Some(refusal) => refusal.to_frame(),
-            // Still holding `state`: see the module docs.
-            None => cmd.execute(&self.db),
+            Some(refusal) => (refusal.to_frame(), None),
+            // Still holding `state`: see the module docs. Counting under the
+            // same lock means that after `PREPARE` no unanswered write on a
+            // frozen key is missing from the count.
+            None => {
+                let unsent = matches!(cmd, Command::Set(..) | Command::Push { .. })
+                    .then(|| Unsent::new(&self.unsent));
+                (cmd.execute(&self.db), unsent)
+            }
+        }
+    }
+
+    /// Wait until every write this node executed has been answered, if it has
+    /// left the ring. A node that left executes nothing, so the count only
+    /// falls. A node that is still on the ring doesn't wait: it keeps taking
+    /// writes, and nobody is about to stop it.
+    async fn drained_if_removed(&self) {
+        let removed = matches!(
+            &*self.lock(),
+            Ownership::Stable { ring, .. } if !ring.contains(&self.me)
+        );
+        if removed {
+            // Fails only if the sender is gone, and `self` holds it.
+            let _ = self.unsent.subscribe().wait_for(|n| *n == 0).await;
         }
     }
 
@@ -380,8 +440,17 @@ async fn serve(socket: TcpStream, node: Arc<Node>) -> io::Result<()> {
         if request == Frame::Array(vec![]) {
             continue;
         }
-        let reply = node.handle(request);
+        let commit = net::command_name(&request).as_deref() == Some("NODE.COMMIT");
+        let (reply, unsent) = node.execute(request);
+        if commit {
+            // Also for a resent COMMIT: its OK makes the same promise.
+            node.drained_if_removed().await;
+        }
         conn.write_frame(&reply).await?;
+        if unsent.is_some() {
+            // `write_frame` only buffers, and the buffer dies with the process.
+            conn.flush().await?;
+        }
     }
 }
 

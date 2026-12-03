@@ -250,3 +250,90 @@ async fn a_refresh_never_goes_back_to_an_older_ring() {
     router.refresh().await;
     assert_eq!(router.epoch(), 3);
 }
+
+/// A coordinator that answers the first CLUSTER.RING with `first`, then
+/// `later`. The first answer is fixed when the request arrives but takes
+/// 100 ms to come back, like a fetch that was in flight during a change.
+async fn start_changing_coordinator(first: (u64, Ring), later: (u64, Ring)) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let asked = Arc::new(AtomicUsize::new(0));
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (asked, first, later) = (asked.clone(), first.clone(), later.clone());
+            tokio::spawn(async move {
+                let mut conn = Connection::new(socket);
+                while let Ok(Some(_)) = conn.read_request().await {
+                    let (epoch, ring) = if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        &first
+                    } else {
+                        &later
+                    };
+                    if conn.write_frame(&ring.to_frame(*epoch)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn one_node_ring(node: &str) -> Ring {
+    Ring::with_nodes(50, [node.to_string()])
+}
+
+fn rpush(value: &str) -> Frame {
+    Frame::Array(
+        ["RPUSH", "l", value]
+            .map(|a| Frame::bulk(a.to_string()))
+            .into(),
+    )
+}
+
+#[tokio::test]
+async fn a_lost_write_is_not_retried_while_the_node_is_on_the_ring() {
+    let node = start_flaky_node().await;
+    let ring = one_node_ring(&node);
+    // A newer epoch alone isn't enough: the node has to be gone.
+    let coordinator = start_changing_coordinator((2, ring.clone()), (2, ring.clone())).await;
+    let router = Router::new(coordinator, View { epoch: 1, ring });
+    let mut nodes = Nodes::default();
+    let reply = handle(rpush("x"), &router, &mut nodes).await;
+    assert!(
+        matches!(&reply, Frame::Error(m) if m.contains("unreachable")),
+        "{reply:?}"
+    );
+    assert_eq!(ask(&node, &["LLEN", "l"]).await, Frame::Integer(0));
+}
+
+#[tokio::test]
+async fn a_lost_write_does_not_trust_a_ring_fetch_from_before_the_loss() {
+    let gone = start_flaky_node().await;
+    let new = start_nodes(1).await.remove(0);
+    let old_ring = one_node_ring(&gone);
+    let coordinator =
+        start_changing_coordinator((1, old_ring.clone()), (2, one_node_ring(&new))).await;
+    let router = Arc::new(Router::new(
+        coordinator,
+        View {
+            epoch: 1,
+            ring: old_ring,
+        },
+    ));
+
+    // This fetch will return the old ring, after the write below is lost.
+    let in_flight = tokio::spawn({
+        let router = router.clone();
+        async move { router.refresh().await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut nodes = Nodes::default();
+    let reply = handle(rpush("x"), &router, &mut nodes).await;
+    assert_eq!(reply, Frame::Integer(1));
+    assert_eq!(ask(&new, &["LLEN", "l"]).await, Frame::Integer(1));
+    in_flight.await.unwrap();
+}

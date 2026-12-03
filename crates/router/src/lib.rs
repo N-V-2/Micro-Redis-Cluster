@@ -20,10 +20,13 @@
 //! finishes, so the retries end. Clients never see a refusal.
 //!
 //! If the connection to a node fails before the command was sent, the
-//! command is retried the same way. If it fails after sending, the node may
-//! have run the command: a read is retried, since running it twice is
-//! harmless, but a write is answered with an error, since re-running an RPUSH
-//! could duplicate its values.
+//! command is retried the same way. If it fails after sending, a read is
+//! retried too, since running it twice is harmless. A write is retried only if
+//! a ring fetched after the failure no longer contains the node. A node is
+//! stopped only once it has been removed, and its removal finishes only once
+//! every write it executed has been answered, so a write that got no answer
+//! never ran. If the node is still on the ring, the write may have run, and
+//! re-running an RPUSH could duplicate its values, so the client gets an error.
 //!
 //! Every client connection has its own connections to the nodes, opened when
 //! first needed. A client's commands are handled one at a time, so they
@@ -48,6 +51,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_BACKOFF: Duration = Duration::from_millis(1);
 const MAX_BACKOFF: Duration = Duration::from_millis(20);
+/// How often to ask the coordinator whether a node was removed before giving
+/// up on a write whose connection failed.
+const REMOVAL_CHECKS: usize = 10;
 
 /// The router's view of the cluster: a ring and the epoch it belongs to.
 #[derive(Debug)]
@@ -137,6 +143,33 @@ impl Router {
             )),
         }
         self.refreshes.fetch_add(1, Ordering::Release);
+    }
+
+    /// Is `node` off the ring, according to a fetch that starts now?
+    ///
+    /// Unlike [`Router::refresh`], this never takes another caller's result:
+    /// that fetch may have been answered before the node's removal was
+    /// published. `false` also if the coordinator doesn't answer.
+    async fn was_removed(&self, node: &str) -> bool {
+        let mut backoff = Backoff::new();
+        for _ in 0..REMOVAL_CHECKS {
+            let mut client = self.fetcher.lock().await;
+            let fetched = fetch(&mut client, &self.coordinator).await;
+            self.refreshes.fetch_add(1, Ordering::Release);
+            match fetched {
+                Ok(view) => {
+                    self.adopt(view);
+                    return !self.view().ring.contains(node);
+                }
+                Err(e) => self.complain(format_args!(
+                    "can't refresh the ring from {}: {e}",
+                    self.coordinator
+                )),
+            }
+            drop(client);
+            backoff.wait().await;
+        }
+        false
     }
 
     /// Replace the view, unless `view` is no newer than the current one.
@@ -342,6 +375,8 @@ async fn handle(request: Frame, router: &Router, nodes: &mut Nodes) -> Frame {
                 router.complain(format_args!("lost {owner} during a read: {e}; retrying"));
                 Retry::Refresh
             }
+            // `was_removed` has already refreshed the ring.
+            Err(SendError::Lost(_)) if router.was_removed(owner).await => Retry::Wait,
             Err(SendError::Lost(e)) => return unreachable_node(owner, &e),
         };
         if let Retry::Refresh = retry {
