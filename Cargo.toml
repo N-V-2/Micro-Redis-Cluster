@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "experiments"]
 # The tools (mrc-check, micro-redis) are a git submodule with their own
 # workspace. Excluding them stops Cargo from adopting micro-redis as one of
 # our members when we depend on it by path.

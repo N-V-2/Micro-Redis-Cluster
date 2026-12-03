@@ -1,0 +1,8 @@
+# change_start_ms=3000,change_end_ms=3470
+window,keys,requests,throughput_per_s,p50_ms,p99_ms,p999_ms,max_ms,p50_corrected_ms,p99_corrected_ms
+before,moving,169020,56333,0.280,0.434,0.532,1.148,0.280,0.435
+before,not_moving,169152,56377,0.279,0.432,0.534,1.261,0.279,0.433
+during,moving,59,126,0.352,490.161,490.161,490.161,251.023,481.327
+during,not_moving,33326,70904,0.166,0.315,8.194,59.445,0.176,49.363
+after,moving,365120,55918,0.282,0.435,0.543,1.970,0.282,0.436
+after,not_moving,375066,57441,0.276,0.425,0.524,5.830,0.276,0.426

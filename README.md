@@ -37,6 +37,7 @@ same whether they run on one machine or several.
 | `crates/coordinator` | `mrc-coordinator` | Holds the ring and its epoch, and answers `CLUSTER.*` commands |
 | `crates/cluster-ctl` | `cluster-ctl` | Operator CLI, talks to the coordinator |
 | `crates/tests` | (tests only) | In-process integration tests: whole clusters on ephemeral ports |
+| `experiments` | `ring-stats`, `migration-load` | Measurements; see [Experiments](#experiments) |
 
 The node, router and coordinator are each a library with a thin `main.rs`, so
 the integration tests can run them inside one process.
@@ -377,14 +378,16 @@ checking after each step that at most one node serves the moving key.
 
 ### Known limitations
 
-- **A removed node that has been shut down.** If a router's cached connection
-  to such a node fails after a write was sent, the router can't prove the
-  write didn't run, so it reports an error instead of retrying (a read is
-  retried). In practice
-  the command almost certainly didn't run: after its `COMMIT` the node refuses
-  everything, and anything it executed earlier was answered long before it was
-  stopped. This costs availability in a narrow window and never costs
-  correctness.
+- **A write to a node that was just removed and stopped can fail.** If a
+  router hasn't heard of the removal and its open connection to the node fails
+  after a write was sent, the router can't prove the write didn't run. It
+  answers with an error instead of retrying, because re-running an `RPUSH` could
+  duplicate its values (a read is retried). `check.sh full` is therefore flaky:
+  it usually passes, but 2 of 5 runs on one day failed with `ERR storage node
+  127.0.0.1:7001 is unreachable`. With repeated adds and removes at 200 requests
+  per second, all 3 one-minute runs failed, with 171 such errors over about 200
+  removals. No acknowledged write was lost in any of them: it costs
+  availability, not correctness.
 - **The stall lasts for the whole copy.** All moving keys freeze together from
   `PREPARE` to `COMMIT`. With small data sets that takes milliseconds. With
   much more data, moving one vnode arc at a time would bound the stall, at the
@@ -398,6 +401,14 @@ checking after each step that at most one node serves the moving key.
   holds no keys before starting. A node removed earlier can rejoin only while
   the cluster is still at the epoch it was removed at. Otherwise it has to be
   restarted, so that it starts empty at epoch 0.
+- **`PREPARE` and `COMMIT` walk the whole key space under the node's lock.**
+  To find the keys that move, a source node checks every key it holds, and at
+  `COMMIT` it deletes the ones it gave away, both inside the critical section
+  that every command takes. For that long, commands on *every* key of that
+  node wait, not just the moving ones. Each pause is 2 to 6 ms at 100,000
+  keys, but 35 to 60 ms at 1,000,000 keys (see
+  [Latency during a migration](#latency-during-a-migration)). Indexing keys
+  by vnode arc would make both steps proportional to the moving keys only.
 - **One lock for check + execute** serialises each node's commands. The key
   space already does that, but sharding it later would mean revisiting the
   argument above.
@@ -598,3 +609,149 @@ Besides unit tests in each crate, `crates/tests` starts whole clusters
 (nodes, coordinator, routers) inside the test process on ephemeral ports.
 See the end of [Ownership checks and stale routers](#ownership-checks-and-stale-routers)
 for which test covers which race.
+
+## Experiments
+
+Everything here runs on one machine (Apple M4, 10 cores), with the cluster
+from `start-cluster.sh`: three storage nodes, 100 vnodes each, unless noted.
+Keys are `key:0`, `key:1`, .... To reproduce:
+
+```sh
+./scripts/build.sh
+./experiments/run-all.sh     # about 4 minutes; or run the scripts one by one:
+./experiments/ring.sh                # balance and movement, offline
+./experiments/migration-latency.sh   # starts and stops its own clusters
+./experiments/router-overhead.sh     # needs redis-benchmark
+./experiments/plot.sh                # installs matplotlib into experiments/.venv
+```
+
+Summaries are in `experiments/results/`, plots in `experiments/plots/`.
+Per-request latency data goes to `run/experiments/`. `ring-stats` computes
+with the same `Ring` the cluster uses. Because vnode positions come from node
+addresses, each configuration is measured over 20 address sets, the first
+being 127.0.0.1:7001 and up.
+
+### Balance
+
+Keys on the fullest node relative to the average, 200,000 keys
+(`results/balance.csv`):
+
+| vnodes | 3 nodes, mean | 3 nodes, worst | 10 nodes, mean | 10 nodes, worst |
+|---:|---:|---:|---:|---:|
+| 1 | 1.75 | 2.64 | 2.92 | 4.15 |
+| 10 | 1.26 | 1.63 | 1.55 | 1.97 |
+| 100 | 1.08 | 1.18 | 1.14 | 1.21 |
+| 1000 | 1.03 | 1.08 | 1.05 | 1.11 |
+
+![Balance](experiments/plots/balance.png)
+
+With one position per node, arc lengths are as uneven as random points
+make them: the fullest of ten nodes holds about three times its share, and
+in one address set the emptiest node got 0.24% of its fair share. The
+imbalance shrinks roughly as 1/√vnodes. 100 vnodes (the default) keeps every
+node within about 20% of the average, and 1000 within about 10%, at the cost
+of a bigger ring: 1000 × N entries to search per lookup and to rebuild per
+change, which is still small.
+
+### Movement
+
+Fraction of keys that change owner, 100 vnodes, mean over 20 address sets
+(`results/movement.csv` also has 10 and 1000 vnodes):
+
+| change | ring | ideal | `hash mod N` |
+|---|---:|---:|---:|
+| 3 → 4 | 0.255 | 0.250 | 0.747 |
+| 4 → 3 | 0.254 | 0.250 | 0.747 |
+| 9 → 10 | 0.096 | 0.100 | 0.900 |
+| 10 → 9 | 0.103 | 0.100 | 0.900 |
+
+![Movement](experiments/plots/movement.png)
+
+The ring moves only the keys it must: those that land on the new node, or
+were on the removed one, so on average 1/N of them. Which keys, and how many
+in one particular change, depends on the arcs the joining or leaving node
+holds. That spread shrinks with more vnodes: going from 3 to 4 nodes moves
+between 0.14 and 0.37 of the keys with 10 vnodes, 0.21 and 0.29 with 100, and
+0.24 and 0.27 with 1000. `hash mod N` reshuffles almost everything, (N−1)/N of the keys for N → N−1 and N/(N+1)
+for N → N+1, because changing the modulus changes the owner of nearly every
+hash. Live, the count matches exactly: adding 127.0.0.1:7101 to the default
+cluster with 100,000 keys moved 29,662 keys, the number `Ring` predicts.
+
+### Latency during a migration
+
+`migration-load` loads N keys through a router, runs 16 closed-loop clients
+on keys that will move and 16 on keys that won't (half GET, half SET, 64-byte
+values), and adds a fourth node 3 seconds in. The two pools are separate
+because a closed-loop client that hits a moving key waits for it. Within a
+few requests, every client of a shared pool would be parked on some moving
+key, and non-moving throughput would fall for reasons that have nothing to do
+with the cluster.
+
+Latency in ms during the change, from `results/migration-<keys>.csv`, over
+requests that started while `add-node` was running:
+
+| keys | moved | add-node took | moving p50 / p99 / max | not moving p50 / p99 / max |
+|---:|---:|---:|---|---|
+| 10,000 | 2,896 | 6 ms | 8.2 / 11.0 / 11.1 | 0.18 / 0.90 / 0.98 |
+| 100,000 | 29,662 | 41 ms | 40 / 63 / 64 | 0.18 / 4.8 / 6.3 |
+| 1,000,000 | 297,011 | 470 ms | 251 / 481 / 490 | 0.18 / 49 / 59 |
+
+Before and after the change, both classes have a p50 of 0.28 ms and a p99 of
+0.43 to 0.44 ms at every size.
+
+The p50 and p99 are the `corrected` columns, which account for coordinated
+omission. A closed-loop client stuck on a moving key sends nothing else until
+it gets its answer, so a stall of any length counts as one slow request per
+client. At 1,000,000 keys, only 16 of the 59 moving-key requests in the window
+stalled (one per client), and the other 43 got in just before the freeze, so
+the plain median is 0.35 ms during a change that blocks these keys for half a
+second. The corrected columns add the requests each client would have sent
+while it waited, one per median latency, as HdrHistogram does. They answer
+"how long does a request sent at a random moment during the change wait?".
+The CSVs have both versions.
+
+![Latency during a migration](experiments/plots/migration-latency.png)
+
+- **Moving keys stall for the whole change.** The stalled requests (the orange
+  points at the top left of each panel) wait from `PREPARE` to `COMMIT`, plus
+  up to 20 ms of router backoff, so a request sent at a random moment waits
+  about half the change. The change takes longer the more data moves: 1.4 to
+  2.1 µs per moved key here. Afterwards latency goes straight back to normal.
+- **Keys that aren't moving are barely affected up to 100,000 keys, but pause
+  twice at 1,000,000.** Their median *drops* during the change (0.18 ms
+  against 0.28), because the moving-key clients are parked and the machine
+  is less busy. The pauses are `PREPARE` at the start and `COMMIT` at the end,
+  which walk every key on a source node under that node's lock: 2 to 6 ms each
+  at 100,000 keys, and 51 to 59 ms, then 35 to 41 ms, at 1,000,000 (the blue
+  clusters at the two ends of the grey band in the bottom panel). See
+  [Known limitations](#known-limitations).
+
+### Router overhead
+
+`redis-benchmark -t set,get -n 200000 -r 100000 -d 64`, without pipelining,
+median of 3 runs (`results/router-overhead.csv`). `node` is one `mrc-node`
+addressed directly, which adds the ownership check but no extra hop:
+
+| target | SET req/s, 50 clients | GET req/s, 50 clients | p50, 1 client |
+|---|---:|---:|---:|
+| micro-redis | 240,400 | 238,900 | 15 µs |
+| node | 237,000 | 236,400 | 15 µs |
+| router → 1 node | 114,700 | 115,900 | 31 µs |
+| router → 3 nodes | 117,400 | 117,000 | 31 µs |
+
+![Router overhead](experiments/plots/router-overhead.png)
+
+The ownership check costs at most 1 to 2%, about as much as runs differ from
+each other. The router halves throughput (−52% for SET, −51% for GET with one
+node) and adds about 16 µs to each request: a second loopback round trip, plus
+parsing each request to find its key. The benchmark, the router and the nodes
+all share the same 10 cores, so the router's own CPU use counts against the
+nodes. Spreading the keys over 3 nodes instead of 1 makes little difference,
+which suggests that the router, not the node, is the bottleneck. Routers share
+nothing but the coordinator's ring, so more of them, with clients spread
+across them, should add throughput until the nodes or the cores run out. That
+isn't measured here.
+
+The migration numbers were measured with a node that also waits for its unsent
+replies before acknowledging `COMMIT`, a change that isn't part of this
+version. Runs without it gave the same latencies within noise.

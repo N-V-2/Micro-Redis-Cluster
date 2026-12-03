@@ -211,6 +211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrc-experiments"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "micro-redis",
+ "mrc-common",
+ "tokio",
+]
+
+[[package]]
 name = "mrc-node"
 version = "0.1.0"
 dependencies = [
