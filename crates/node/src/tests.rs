@@ -382,3 +382,76 @@ fn permutations<T: Copy>(rest: &[T], prefix: &mut Vec<T>, out: &mut Vec<Vec<T>>)
         prefix.pop();
     }
 }
+
+/// Serve `node` on a free port and return its address.
+async fn listen(node: &Arc<Node>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(super::run(listener, node.clone()));
+    addr
+}
+
+/// Send `COMMIT 2` to `addr` in a background task.
+fn spawn_commit(addr: std::net::SocketAddr) -> tokio::task::JoinHandle<Frame> {
+    tokio::spawn(async move {
+        let mut client = micro_redis::Client::connect(addr).await.unwrap();
+        client.command(proto::commit_args(2)).await.unwrap()
+    })
+}
+
+/// Executes a write on A, whose reply the caller decides when to send, then
+/// takes A through the steps up to COMMIT of the change to `next`.
+fn unanswered_write(a: &Node, next: &Ring) -> Unsent {
+    let r1 = ring(&[A, B]);
+    let b = Node::new(B);
+    bootstrap(&[a, &b], &r1);
+    let k = key_from_to(&r1, &r1, A, A, 0);
+    let (reply, unsent) = a.execute(frame(
+        ["RPUSH", &k, "x"]
+            .map(|s| Bytes::from(s.to_string()))
+            .into(),
+    ));
+    assert_eq!(reply, Frame::Integer(1));
+    prepare(a, 1, 2, next);
+    unsent.expect("an executed write is counted")
+}
+
+#[tokio::test]
+async fn a_leaving_node_acknowledges_commit_only_after_answering_its_writes() {
+    let a = Arc::new(Node::new(A));
+    let unsent = unanswered_write(&a, &ring(&[B]));
+    let addr = listen(&a).await;
+
+    // A resent COMMIT makes the same promise, so it has to wait too.
+    for _ in 0..2 {
+        let commit = spawn_commit(addr);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!commit.is_finished(), "a write is still unanswered");
+        commit.abort();
+    }
+    let commit = spawn_commit(addr);
+    drop(unsent);
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), commit).await;
+    assert_eq!(reply.expect("COMMIT never finished").unwrap(), Frame::ok());
+}
+
+#[tokio::test]
+async fn a_staying_node_acknowledges_commit_at_once() {
+    let a = Arc::new(Node::new(A));
+    let _unsent = unanswered_write(&a, &ring(&[A, B, C]));
+    let addr = listen(&a).await;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), spawn_commit(addr)).await;
+    assert_eq!(reply.expect("COMMIT is waiting").unwrap(), Frame::ok());
+}
+
+#[test]
+fn only_writes_that_executed_are_counted() {
+    let n = Node::new(A);
+    let args = |a: &[&str]| frame(a.iter().map(|s| Bytes::from(s.to_string())).collect());
+    // Refused: this node owns nothing yet.
+    assert!(n.execute(args(&["SET", "k", "v"])).1.is_none());
+    bootstrap(&[&n], &ring(&[A]));
+    assert!(n.execute(args(&["SET", "k", "v"])).1.is_some());
+    assert!(n.execute(args(&["GET", "k"])).1.is_none());
+    assert_eq!(*n.unsent.borrow(), 0, "dropped with the reply");
+}

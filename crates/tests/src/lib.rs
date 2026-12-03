@@ -29,6 +29,45 @@ pub async fn start_node() -> Arc<Node> {
     node
 }
 
+/// A storage node on its own runtime, so a test can shut it down the way
+/// killing the process does: every socket closes at once.
+pub struct StoppableNode {
+    pub node: Arc<Node>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl StoppableNode {
+    pub async fn start() -> StoppableNode {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let node = runtime.spawn(start_node()).await.unwrap();
+        StoppableNode {
+            node,
+            runtime: Some(runtime),
+        }
+    }
+
+    /// Stop the node and wait until its port refuses connections.
+    pub async fn stop(&mut self) {
+        // Dropping a runtime blocks, which isn't allowed in async code.
+        self.runtime.take().unwrap().shutdown_background();
+        while TcpStream::connect(self.node.addr()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+impl Drop for StoppableNode {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// A coordinator and its nodes.
 pub struct Cluster {
     pub coordinator: Arc<Coordinator>,
