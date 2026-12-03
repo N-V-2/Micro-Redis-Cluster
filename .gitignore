@@ -9,3 +9,6 @@ mrc-history-*.jsonl
 # Local only: notes, the spec, and Claude Code instructions.
 /docs/
 /CLAUDE.md
+
+# Python environment for the experiment plots.
+/experiments/.venv/
