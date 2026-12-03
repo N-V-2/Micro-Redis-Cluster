@@ -29,6 +29,16 @@ Supported commands: `GET`, `SET`, `RPUSH`, `LPUSH`, `LRANGE`, `LLEN`,
 Four programs, all separate processes talking RESP2 over TCP. They work the
 same whether they run on one machine or several.
 
+- **Storage nodes** hold the data and decide for themselves which keys they
+  serve. They refuse everything else.
+- **Routers** speak RESP2 to clients and forward each command to the key's
+  owner. They keep no data, only a copy of the ring that may be out of date, so
+  any number of them can run at once.
+- **The coordinator** owns the authoritative ring and runs membership changes,
+  one at a time. It isn't on the path of client commands.
+- **`cluster-ctl`** is the operator's tool: `add-node`, `remove-node` and
+  `status`, all answered by the coordinator.
+
 | Crate | Binary | Role |
 |---|---|---|
 | `crates/common` | (library) | The hash ring and small networking helpers |
@@ -158,7 +168,7 @@ All messages are RESP2 arrays of bulk strings.
 |---|---|---|---|
 | `NODE.PREPARE <e> <e'> <vnodes> <node>...` | coordinator → every node in the old and new rings | Under the lock: require `Stable { epoch: e }` (or a fresh node at epoch 0), become `Moving { e, ring, e', ring' }`, and snapshot every held key with `ring.owner == self && ring'.owner != self`. Freezing and snapshotting happen in one critical section. | the snapshot: an array of `[key, "string", value]` / `[key, "list", [items...]]` |
 | `NODE.IMPORT <e'> <key> S <value> <key> L <n> <item>... ...` | coordinator → each destination | Require `Moving { next_epoch: e' }` and that every key is incoming here (`ring.owner != self && ring'.owner == self`), then store each key, replacing any existing value. A batch with a key that isn't incoming is rejected whole. | `OK` |
-| `NODE.COMMIT <e'>` | coordinator → every node in the old and new rings | Under the lock: become `Stable { e', ring' }`, then delete every held key with `ring'.owner != self`. | `OK` |
+| `NODE.COMMIT <e'>` | coordinator → every node in the old and new rings | Under the lock: become `Stable { e', ring' }`, then delete every held key with `ring'.owner != self`. A node that isn't in `ring'` then waits until the replies to all its writes are in their sockets. | `OK` |
 | `NODE.STATE` | coordinator, before a change | none | `[epoch, next_epoch or -1, keycount, own address]` |
 
 Every message is idempotent, so the coordinator can resend after a connection
@@ -625,13 +635,36 @@ Extra arguments go to `mrc-check run`, e.g. `./scripts/check.sh static
 --duration 1m`. Histories are saved in `run/history/` and can be re-checked
 with `target/release/mrc-check check run/history/<file>.jsonl`.
 
-To run it directly against a running cluster:
+The scripts honour the same settings as `start-cluster.sh`. If port 7000 is
+taken (macOS), move the coordinator for the checks too:
+
+```sh
+MRC_COORD_PORT=7070 ./scripts/check.sh full
+```
+
+`full` removes a single node, so it rarely catches a problem in how a node
+leaves. Repeating the changes at a low request rate does. Low traffic is the
+hard case, because a router that is idle doesn't find out that its ring is old:
+
+```sh
+./scripts/check.sh full --schedule "add,sleep:400ms,remove,sleep:400ms" \
+    --repeat --duration 60s --clients 16 --rate 200
+```
+
+To run `mrc-check` directly against a running cluster, with the default
+schedule (change the coordinator's port if you moved it):
 
 ```sh
 target/release/mrc-check run \
   --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
-  --schedule ""
+  --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
+  --start-node ./scripts/start-node.sh --stop-node ./scripts/stop-node.sh \
+  --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
+  --router-pid @run/router-6380.pid
 ```
+
+With `--schedule ""` instead of the last four lines it only sends traffic, for
+when you run `cluster-ctl` yourself.
 
 ### Tests
 
@@ -639,8 +672,14 @@ target/release/mrc-check run \
 cargo test --workspace
 ```
 
-Besides unit tests in each crate, `crates/tests` starts whole clusters
-(nodes, coordinator, routers) inside the test process on ephemeral ports.
+| Where | What it covers |
+|---|---|
+| `crates/common` | ring placement and ownership, message encoding |
+| `crates/node` | every row of the ownership table, every order of the coordinator's messages at two nodes, the wait in `COMMIT` |
+| `crates/router` | routing, splitting `EXISTS`, refreshes, when a lost write may be retried |
+| `crates/tests` | whole clusters (nodes, coordinator, routers) inside the test process on ephemeral ports: the races played out step by step, and live adds and removes under load |
+| `experiments` | the percentile and coordinated-omission arithmetic |
+
 See the end of [Ownership checks and stale routers](#ownership-checks-and-stale-routers)
 for which test covers which race.
 
@@ -793,45 +832,70 @@ don't include its cost.
 
 ## Where AI got it wrong
 
-An AI assistant helped write this code. These are the mistakes that mattered,
-and what exposed them.
+An AI assistant helped write this code. These are its mistakes that mattered.
 
-**"The window is narrow in practice."** When a router's connection failed
-after a write was sent, the assistant's design answered the client with an
-error, and listed a node that had just been removed and stopped as a known
-limitation that would rarely matter. It matters whenever a router is idle long
-enough not to hear of a removal. `check.sh full` had passed three times in a
-row, then failed in 2 of 5 runs with `ERR storage node 127.0.0.1:7001 is
-unreachable`. A test that removes a node, shuts it down and writes through a
-stale router failed every time. With repeated adds and removes at 200 requests
-per second, all 3 one-minute runs failed, with 171 client errors over about 200
-removals. The obvious fix, always retrying, could have applied an `RPUSH` twice.
-The actual fix makes the leaving node finish answering its writes before its
-removal completes, so the router can prove that a lost write never ran (see
-[Writes to a node that was just
-stopped](#writes-to-a-node-that-was-just-stopped)). The same runs now pass with
-no client errors.
+### An error for writes to a node that was just stopped
 
-**A stress test that avoided the bug.** The assistant's first version of that
-stress test sent 8,000 requests per second, on the theory that more traffic
-finds more races. It ran 65 removals without a single error on the broken code:
-at that rate some request is refused within milliseconds and the router catches
-up before the node stops. Low traffic is the hard case.
+- **Suggested:** when a router's connection to a node fails after a write was
+  sent, answer the client with an error. A node that had been removed and
+  stopped was listed as a known limitation with a narrow window.
+- **Why it was wrong:** the window is open for as long as a router hasn't heard
+  of the removal. A client saw `ERR storage node 127.0.0.1:7001 is unreachable`
+  about 20 ms after `remove-node` had returned. No write was lost, but a
+  membership change must not be visible to clients.
+- **How it was caught:** `check.sh full` had passed three times in a row, then
+  failed in 2 of 5 runs. A test that removes a node, shuts it down and writes
+  through a stale router failed every time. Always retrying would have fixed the
+  error and could have applied an `RPUSH` twice. Instead, a leaving node
+  finishes answering its writes before its removal completes, so a router can
+  tell that the lost write never ran (see [Writes to a node that was just
+  stopped](#writes-to-a-node-that-was-just-stopped)). One detail would have
+  broken that: writing a reply only fills a buffer, so the node has to flush
+  before it counts a write as answered. Reading the connection code showed it
+  before the fix was written.
 
-**A latency figure that hid the stall it measured.** The first version of the
-migration experiment reported a p50 of 0.37 ms for moving keys during a change
-that blocked them for 503 ms. Closed-loop clients send nothing while they wait,
-so each stall counted as one slow request and the median came from requests
-that got in before the freeze. Comparing the number with the plot exposed it,
-and counting the stalled requests confirmed it: exactly 16, one per client, at
-every size. The first correction was wrong too. It added impossibly fast
-requests, which showed up as a *lower* p50 before the change, where the
-correction should do nothing.
+### A stress test that avoided the bug
 
-**A test helper that ran out of ports.** The integration tests opened a new
-connection for every request and closed it normally. Each close leaves a socket
-in `TIME_WAIT`, so running the suite several times in a row used up macOS's
-16,384 ephemeral ports. A single run always passed, so it looked like a rare
-race in the migration code. Running the suite 20 times back to back (7 runs
-failed) and counting sockets with `netstat` found it. Tests now close with a
-reset and reuse one connection per loop.
+- **Suggested:** stress that window with 64 clients at 8,000 requests per
+  second, since more traffic should find more races.
+- **Why it was wrong:** at that rate some request is refused within
+  milliseconds, so the router catches up before the node stops. Low traffic is
+  the hard case.
+- **How it was caught:** 65 removals passed on code that the deterministic test
+  had just shown to be broken. At 200 requests per second the old code failed 3
+  of 3 one-minute runs, with 171 client errors over about 200 removals, and the
+  fixed code passed 5 of 5 with none.
+
+### A latency figure that hid the stall it measured
+
+- **Suggested:** report the p50 and p99 of moving keys over the requests that
+  closed-loop clients started during `add-node`, and put the low p50 down to "a
+  few" requests that got in before the freeze.
+- **Why it was wrong:** a client that is waiting sends nothing, so a stall of
+  any length counts as one slow request. Moving keys showed a p50 of 0.37 ms
+  during a 503 ms freeze, and the early requests were 60 of 76, not a few. It
+  also hid the pauses on keys that aren't moving at 1,000,000 keys.
+- **How it was caught:** rereading the number against the plot, then counting
+  the stalled requests in the raw data: exactly 16, one per client, at every
+  size. The first correction was wrong as well. It also added requests that
+  waited less than one interval, which showed up as a *lower* p50 before the
+  change, where the correction should do nothing.
+
+### A test helper that ran out of ports
+
+- **Suggested:** an integration test helper that opens a new connection for
+  every request and closes it normally, in loops of hundreds of requests.
+- **Why it was wrong:** every normal close leaves a socket in `TIME_WAIT`, and a
+  router opens its own node connections for each client connection. About 12,500
+  sockets piled up against macOS's 16,384 ephemeral ports, and connects started
+  failing with `EADDRNOTAVAIL`. A single run passed, so it looked like a rare
+  race in the migration code.
+- **How it was caught:** running the suite 20 times back to back (7 runs
+  failed), then counting sockets with `netstat`. Tests now close with a reset
+  and reuse one connection per loop, and 30 of 30 runs passed.
+
+One failure is still unexplained. While the 8,000 requests per second stress
+run was going, 1 of 20 runs of the test suite failed and its output wasn't
+kept. About 14,400 sockets were in `TIME_WAIT` shortly afterwards, so running
+out of ports again is the likely cause, but that isn't proven. The next 30 runs
+passed.
