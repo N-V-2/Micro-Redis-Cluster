@@ -790,3 +790,48 @@ The migration numbers were measured with the node that waits for its unsent
 replies before acknowledging `COMMIT`. The router numbers were measured just
 before that change, which also makes the node flush after every write, so they
 don't include its cost.
+
+## Where AI got it wrong
+
+An AI assistant helped write this code. These are the mistakes that mattered,
+and what exposed them.
+
+**"The window is narrow in practice."** When a router's connection failed
+after a write was sent, the assistant's design answered the client with an
+error, and listed a node that had just been removed and stopped as a known
+limitation that would rarely matter. It matters whenever a router is idle long
+enough not to hear of a removal. `check.sh full` had passed three times in a
+row, then failed in 2 of 5 runs with `ERR storage node 127.0.0.1:7001 is
+unreachable`. A test that removes a node, shuts it down and writes through a
+stale router failed every time. With repeated adds and removes at 200 requests
+per second, all 3 one-minute runs failed, with 171 client errors over about 200
+removals. The obvious fix, always retrying, could have applied an `RPUSH` twice.
+The actual fix makes the leaving node finish answering its writes before its
+removal completes, so the router can prove that a lost write never ran (see
+[Writes to a node that was just
+stopped](#writes-to-a-node-that-was-just-stopped)). The same runs now pass with
+no client errors.
+
+**A stress test that avoided the bug.** The assistant's first version of that
+stress test sent 8,000 requests per second, on the theory that more traffic
+finds more races. It ran 65 removals without a single error on the broken code:
+at that rate some request is refused within milliseconds and the router catches
+up before the node stops. Low traffic is the hard case.
+
+**A latency figure that hid the stall it measured.** The first version of the
+migration experiment reported a p50 of 0.37 ms for moving keys during a change
+that blocked them for 503 ms. Closed-loop clients send nothing while they wait,
+so each stall counted as one slow request and the median came from requests
+that got in before the freeze. Comparing the number with the plot exposed it,
+and counting the stalled requests confirmed it: exactly 16, one per client, at
+every size. The first correction was wrong too. It added impossibly fast
+requests, which showed up as a *lower* p50 before the change, where the
+correction should do nothing.
+
+**A test helper that ran out of ports.** The integration tests opened a new
+connection for every request and closed it normally. Each close leaves a socket
+in `TIME_WAIT`, so running the suite several times in a row used up macOS's
+16,384 ephemeral ports. A single run always passed, so it looked like a rare
+race in the migration code. Running the suite 20 times back to back (7 runs
+failed) and counting sockets with `netstat` found it. Tests now close with a
+reset and reuse one connection per loop.
