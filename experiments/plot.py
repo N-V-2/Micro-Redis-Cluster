@@ -124,6 +124,46 @@ def migration_timeline():
     save(fig, "migration-latency.png")
 
 
+def migration_summary():
+    """One bar per key class and data size: p99 while add-node runs."""
+    sizes = sorted(int(p.stem.split("-")[1]) for p in RESULTS.glob("migration-*.csv"))
+    if not sizes:
+        print("no results/migration-*.csv, skipping the latency summary")
+        return
+    p99 = defaultdict(dict)
+    normal = []
+    for keys in sizes:
+        for r in rows(RESULTS / f"migration-{keys}.csv"):
+            if r["window"] == "during":
+                p99[r["keys"]][keys] = float(r["p99_corrected_ms"])
+            elif r["window"] == "before":
+                normal.append(float(r["p99_corrected_ms"]))
+    fig, ax = plt.subplots(figsize=(7, 4))
+    width = 0.38
+    for k, (cls, color, label) in enumerate((("moving", MOVING, "keys being moved"),
+                                             ("not_moving", STAYING, "all other keys"))):
+        xs = [i + (k - 0.5) * width for i in range(len(sizes))]
+        vals = [p99[cls][s] for s in sizes]
+        ax.bar(xs, vals, width * 0.94, color=color, label=label)
+        for x, v in zip(xs, vals):
+            ax.annotate(f"{v:.2g} ms" if v < 100 else f"{v:.0f} ms", (x, v), xytext=(0, 3), textcoords="offset points",
+                        ha="center", fontsize=9)
+    base = statistics.median(normal)
+    ax.axhline(base, color=GREY, lw=1, ls="--", label=f"normal p99 ({base:.2f} ms)")
+    ax.set_yscale("log")
+    ticks = [0.3, 1, 10, 100, 1000]
+    ax.set_yticks(ticks, [f"{t:g}" for t in ticks])
+    ax.minorticks_off()
+    ax.set_ylim(0.2, max(p99["moving"].values()) * 3)
+    ax.set_xticks(range(len(sizes)), [f"{s:,} keys" for s in sizes])
+    ax.set_ylabel("ms (log scale)")
+    ax.set_title("p99 latency while a fourth node is added")
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.legend(frameon=False, loc="upper left")
+    save(fig, "migration-summary.png")
+
+
 def router_overhead():
     path = RESULTS / "router-overhead.csv"
     if not path.exists():
@@ -152,7 +192,7 @@ def router_overhead():
 
 
 def main():
-    for plot in (balance, movement, migration_timeline, router_overhead):
+    for plot in (balance, movement, migration_timeline, migration_summary, router_overhead):
         try:
             plot()
         except FileNotFoundError as e:
