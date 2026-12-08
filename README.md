@@ -96,9 +96,9 @@ The ideal is 1/N = 0.25. `hash mod N` moved 0.747 of the keys for the same chang
 | 100,000 | 41 ms | 40 / 63 | 0.18 / 4.8 |
 | 1,000,000 | 470 ms | 251 / 481 | 0.18 / 49 |
 
-**Router overhead.** With `redis-benchmark` and 50 clients, micro-redis did 240k SET/s. One router in front of one node did 115k SET/s and added about 16 µs at p50, which is one extra loopback hop plus parsing. The ownership check alone costs 1–2%.
+![p99 latency while a node is added: keys being moved vs all other keys](experiments/plots/migration-summary.png)
 
-![Latency during a migration](experiments/plots/migration-latency.png)
+**Router overhead.** With `redis-benchmark` and 50 clients, micro-redis did 240k SET/s. One router in front of one node did 115k SET/s and added about 16 µs at p50, which is one extra loopback hop plus parsing. The ownership check alone costs 1–2%.
 
 More plots are in `experiments/plots/`, and the raw data is in `experiments/results/`.
 
